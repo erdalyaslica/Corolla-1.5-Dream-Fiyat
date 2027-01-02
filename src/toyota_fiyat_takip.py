@@ -5,6 +5,7 @@ import logging
 import os
 import smtplib
 import sys
+import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -18,6 +19,7 @@ TOYOTA_XML_URL = os.getenv("TOYOTA_XML_URL", "https://turkiye.toyota.com.tr/midd
 MODEL_NAME = os.getenv("MODEL_NAME", "1.5 Dream Multidrive S")
 STATE_FILE = Path(os.getenv("STATE_FILE", "data/fiyat_gecmisi.csv"))
 MIN_VALID_PRICE = int(os.getenv("MIN_VALID_PRICE", "1500000"))
+EMAIL_RETRY_DELAYS = (5, 15)  # Denemeler arası bekleme (saniye); toplam 3 deneme
 
 
 @dataclass
@@ -168,6 +170,13 @@ def price_card(result, previous_price=None):
     </div>"""
 
 
+def is_permanent_email_error(exc):
+    # Yanlış şifre veya reddedilen alıcı gibi 5xx hataları tekrar denemekle düzelmez.
+    if isinstance(exc, smtplib.SMTPRecipientsRefused):
+        return all(code >= 500 for code, _ in exc.recipients.values())
+    return isinstance(exc, smtplib.SMTPResponseException) and exc.smtp_code >= 500
+
+
 def send_email(subject, body):
     if os.getenv("EMAIL_ENABLED", "true").lower() != "true":
         logging.info("E-posta gönderimi kapalı")
@@ -176,10 +185,24 @@ def send_email(subject, body):
     recipients = [x.strip() for x in required("NOTIFICATION_EMAIL").split(",") if x.strip()]
     msg = MIMEText(body, "html", "utf-8")
     msg["Subject"], msg["From"], msg["To"] = subject, sender, ", ".join(recipients)
-    with smtplib.SMTP("smtp.gmail.com", 587) as server:
-        server.starttls()
-        server.login(sender, email_app_password())
-        server.sendmail(sender, recipients, msg.as_string())
+    password = email_app_password()
+    attempts = len(EMAIL_RETRY_DELAYS) + 1
+    for attempt in range(1, attempts + 1):
+        try:
+            with smtplib.SMTP("smtp.gmail.com", 587, timeout=30) as server:
+                server.starttls()
+                server.login(sender, password)
+                server.sendmail(sender, recipients, msg.as_string())
+            logging.info("E-posta gönderildi (deneme %s/%s)", attempt, attempts)
+            return
+        except (smtplib.SMTPException, OSError) as exc:
+            if attempt == attempts or is_permanent_email_error(exc):
+                raise
+            delay = EMAIL_RETRY_DELAYS[attempt - 1]
+            logging.warning(
+                "E-posta denemesi %s/%s başarısız: %s; %s sn sonra tekrar denenecek", attempt, attempts, exc, delay
+            )
+            time.sleep(delay)
 
 
 def send_telegram(text):
